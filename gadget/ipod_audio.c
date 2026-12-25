@@ -36,7 +36,7 @@
 #define MIN_PERIODS 4
 
 #define NUM_USB_AUDIO_TRANSFERS 4
-#define MAX_USB_AUDIO_PACKET_SIZE 180
+#define MAX_USB_AUDIO_PACKET_SIZE 192
 
 #include "ipod.h"
 
@@ -66,6 +66,7 @@ struct ipod_audio {
 	struct usb_request **in_req;
 
 	int cnt;
+	unsigned int pkt_acc;           /* fractional byte accumulator */
 
 	/*
 	 * While the USB endpoint is stopped but the PCM stream is still running,
@@ -91,9 +92,9 @@ static inline struct ipod_audio *func_to_ipod_audio(struct usb_function *f)
 
 static struct snd_pcm_hardware ipod_audio_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
-	.rates = SNDRV_PCM_RATE_44100,
+	.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
 	.rate_min = 44100,
-	.rate_max = 44100,
+	.rate_max = 48000,
 	.buffer_bytes_max = BUFFER_BYTES_MAX,
 	//.period_bytes_max = PRD_SIZE_MAX,
 	//.period_bytes_min = MAX_USB_AUDIO_PACKET_SIZE,
@@ -330,17 +331,17 @@ static void ipod_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
 
 	spin_lock_irqsave(&audio->play_lock, flags);
 
-	if (audio->cnt < 9)
-	{
-		req->length = 176;
-		req->actual = 176;
-	}
-	else
-	{
-		req->length = 180;
-		req->actual = 180;
-	}
-	audio->cnt = (audio->cnt + 1) % 10;
+	/*
+	 * Bytes per 1 ms isochronous frame: 192 at 48 kHz stereo S16, 176.4
+	 * average at 44.1 kHz.  Spread the fraction with an accumulator so the
+	 * long-term average is exact for any rate.
+	 */
+	audio->pkt_acc += audio->bytes_per_sec;
+	req->length = audio->pkt_acc / 1000;
+	audio->pkt_acc %= 1000;
+	if (req->length > MAX_USB_AUDIO_PACKET_SIZE)
+		req->length = MAX_USB_AUDIO_PACKET_SIZE;
+	req->actual = req->length;
 
 	pending = audio->hw_ptr % audio->period_size;
 	pending += req->actual;
