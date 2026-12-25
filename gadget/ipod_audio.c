@@ -21,11 +21,17 @@
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
 
 
 
-#define BUFFER_BYTES_MAX (PAGE_SIZE * 16)
-#define PRD_SIZE_MAX PAGE_SIZE
+/* ~3 seconds of audio at 44100 Hz stereo S16 - large enough for players
+ * requesting a long buffer (e.g. bluealsa-aplay's --pcm-buffer-time) so they
+ * do not have to drop frames while the USB endpoint is temporarily stopped. */
+#define BUFFER_BYTES_MAX (PAGE_SIZE * 128)
+/* ~186 ms period – large enough that jiffie-scheduler jitter is negligible
+ * relative to one period, small enough for low latency on resume. */
+#define PRD_SIZE_MAX (PAGE_SIZE * 8)
 
 #define MIN_PERIODS 4
 
@@ -60,6 +66,22 @@ struct ipod_audio {
 	struct usb_request **in_req;
 
 	int cnt;
+
+	/*
+	 * While the USB endpoint is stopped but the PCM stream is still running,
+	 * this work advances hw_ptr and calls snd_pcm_period_elapsed so that
+	 * the ALSA ring buffer never fills up (which would cause an XRUN and
+	 * kill bluealsa-aplay).
+	 *
+	 * We use ktime to compute how many bytes SHOULD have been consumed
+	 * since USB stopped, so that late wake-ups catch up immediately rather
+	 * than falling behind and letting the buffer fill.
+	 */
+	struct delayed_work silence_work;
+	unsigned int period_us;       /* period duration in microseconds */
+	u32 bytes_per_sec;            /* rate * channels * sample_bytes */
+	ktime_t silence_start_ktime;  /* ktime when silence drain began */
+	ssize_t silence_start_hw_ptr; /* hw_ptr value when silence drain began */
 };
 
 static inline struct ipod_audio *func_to_ipod_audio(struct usb_function *f)
@@ -122,6 +144,15 @@ static int ipod_audio_pcm_hw_params(struct snd_pcm_substream *substream,
 			audio->dma_bytes = substream->runtime->dma_bytes;
 			audio->dma_area = substream->runtime->dma_area;
 			audio->period_size = params_period_bytes(hw_params);
+			/* period duration in µs = period_frames * 1e6 / rate */
+			audio->period_us = (unsigned int)div_u64(
+				(u64)params_period_size(hw_params) * USEC_PER_SEC,
+				params_rate(hw_params));
+			/* bytes/sec used by time-based silence drain */
+			audio->bytes_per_sec =
+				params_rate(hw_params) *
+				params_channels(hw_params) *
+				(snd_pcm_format_physical_width(params_format(hw_params)) / 8);
 		}
 	}
 	return err;
@@ -167,9 +198,26 @@ static int ipod_audio_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 
 	spin_unlock_irqrestore(&audio->play_lock, flags);
 
-	/* Clear buffer after Play stops */
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && !audio->ss)
-		memset(audio->rbuf, 0, MAX_USB_AUDIO_PACKET_SIZE * NUM_USB_AUDIO_TRANSFERS);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		if (!audio->ss) {
+			/* PCM stream is ending - stop the silence drain work */
+			cancel_delayed_work(&audio->silence_work);
+			memset(audio->rbuf, 0, MAX_USB_AUDIO_PACKET_SIZE * NUM_USB_AUDIO_TRANSFERS);
+		} else if (!audio->in_ep_enabled && audio->period_us) {
+			/*
+			 * PCM (re)started while USB endpoint is still down
+			 * (e.g. a player recovering an XRUN, or a new
+			 * connection while the host hasn't enabled the
+			 * endpoint yet).  Restart the silence drain from
+			 * the current hw_ptr so the time-based accounting is
+			 * correct from this moment forward.
+			 */
+			audio->silence_start_ktime = ktime_get();
+			audio->silence_start_hw_ptr = audio->hw_ptr;
+			mod_delayed_work(system_wq, &audio->silence_work,
+					 usecs_to_jiffies(audio->period_us));
+		}
+	}
 
 	return err;
 }
@@ -184,6 +232,54 @@ static int ipod_audio_pcm_null(struct snd_pcm_substream *substream)
 {
 	struct ipod_audio *audio = snd_pcm_substream_chip(substream);
 	return 0;
+}
+
+static void ipod_audio_silence_work_fn(struct work_struct *work)
+{
+	struct ipod_audio *audio = container_of(to_delayed_work(work),
+						struct ipod_audio, silence_work);
+	struct snd_pcm_substream *substream;
+	unsigned long flags;
+	bool update_alsa = false;
+
+	spin_lock_irqsave(&audio->play_lock, flags);
+	substream = audio->ss;
+
+	if (!audio->in_ep_enabled && substream &&
+	    audio->period_size && audio->dma_bytes && audio->bytes_per_sec) {
+		/*
+		 * Compute how many bytes SHOULD have been consumed since the
+		 * silence drain started, based on wall-clock time.  This means
+		 * even if this work item fired late (scheduler jitter), we
+		 * immediately catch up to where hw_ptr should be, rather than
+		 * advancing by only one period and leaving the buffer too full.
+		 */
+		s64 elapsed_ns = ktime_to_ns(
+			ktime_sub(ktime_get(), audio->silence_start_ktime));
+		s64 should_have_consumed = div_s64(
+			elapsed_ns * (s64)audio->bytes_per_sec, NSEC_PER_SEC);
+
+		/*
+		 * Clamp to at most (dma_bytes - period_size) ahead of the start
+		 * position so we never lap appl_ptr and cause a spurious xrun.
+		 */
+		if (should_have_consumed > (s64)(audio->dma_bytes - audio->period_size))
+			should_have_consumed = (s64)(audio->dma_bytes - audio->period_size);
+
+		audio->hw_ptr = (audio->silence_start_hw_ptr + (ssize_t)should_have_consumed)
+				% (ssize_t)audio->dma_bytes;
+		update_alsa = true;
+	} else {
+		substream = NULL;
+	}
+	spin_unlock_irqrestore(&audio->play_lock, flags);
+
+	if (substream) {
+		if (update_alsa)
+			snd_pcm_period_elapsed(substream);
+		schedule_delayed_work(&audio->silence_work,
+				 usecs_to_jiffies(audio->period_us));
+	}
 }
 
 static struct snd_pcm_ops ipod_audio_pcm_ops = {
@@ -210,14 +306,19 @@ static void ipod_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
 	//trace_printk("status=%d ep_enabled=%d\n", req->status, audio->in_ep_enabled);
 	//trace_ipod_req_out_done(req);
 
-	//if (req->status == -ESHUTDOWN)
-	if (!audio->in_ep_enabled || req->status)
+	/* If the endpoint is being torn down, drop the request entirely. */
+	if (!audio->in_ep_enabled)
 		return;
-	
-	// if(req->status) {
-	// 	usb_ep_free_request(audio->in_ep, req);
-	// 	return;
-	// }
+
+	/*
+	 * On transient USB errors (e.g. -EPROTO, -ETIMEDOUT) skip the data
+	 * copy but still re-queue so the transfer pipeline stays alive.
+	 * Without this every error permanently removes a request from
+	 * circulation; once all NUM_USB_AUDIO_TRANSFERS are gone audio
+	 * silently dies until the host does a set_alt stop/start cycle.
+	 */
+	if (req->status)
+		goto exit;
 
 	//if (audio->dma_area == NULL)
 	//	goto exit;
@@ -333,36 +434,59 @@ static int ipod_audio_start(struct ipod_audio* audio) {
 	int ret = 0;
 	int i;
 	struct usb_request *req;
+	unsigned long flags;
 
 	pr_info("audio start\n");
 
 	if(audio->in_ep_enabled) {
 		return 0;
 	}
-	audio->in_ep_enabled = true;
+
+	/* Stop draining the ALSA buffer with silence - USB is taking over */
+	cancel_delayed_work(&audio->silence_work);
+
+	/*
+	 * Sync our hw_ptr to just behind the current appl_ptr so we play the
+	 * freshest data in the ring buffer instead of whatever stale content
+	 * was there before the USB stop.  Leave MIN_PERIODS worth of data as
+	 * a margin so the host has something to consume right away.
+	 */
+	spin_lock_irqsave(&audio->play_lock, flags);
+	if (audio->ss && audio->dma_bytes && audio->period_size) {
+		struct snd_pcm_runtime *runtime = audio->ss->runtime;
+		snd_pcm_uframes_t appl = READ_ONCE(runtime->control->appl_ptr);
+		snd_pcm_uframes_t margin = runtime->period_size * MIN_PERIODS;
+		snd_pcm_uframes_t target = (appl > margin) ? (appl - margin) : 0;
+		audio->hw_ptr = frames_to_bytes(runtime, target % runtime->buffer_size);
+	}
+	spin_unlock_irqrestore(&audio->play_lock, flags);
+
 	ret = config_ep_by_speed(audio->func.config->cdev->gadget, &audio->func, audio->in_ep);
 	if (ret)
 	{
 		DBG(audio->func.config->cdev, "config_ep_by_speed FAILED!\n");
-		return ret;
+		goto start_fail;
 	}
-	
+
 	ret = usb_ep_enable(audio->in_ep);
 	if (ret < 0)
 	{
 		DBG(audio->func.config->cdev, "Enable IN endpoint FAILED!\n");
-		return ret;
+		goto start_fail;
 	}
 
 	usb_ep_fifo_flush(audio->in_ep);
-	
 
-	
+	/* Mark enabled before queuing so completion handlers see it correctly. */
+	audio->in_ep_enabled = true;
+
 	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++){
 		if (!audio->in_req[i]) {
 			req = usb_ep_alloc_request(audio->in_ep, GFP_ATOMIC);
 			if(req == NULL) {
-				return -ENOMEM;
+				usb_ep_disable(audio->in_ep);
+				ret = -ENOMEM;
+				goto start_fail;
 			}
 			audio->in_req[i] = req;
 			req->zero = 0;
@@ -376,8 +500,25 @@ static int ipod_audio_start(struct ipod_audio* audio) {
 			ERROR(audio->func.config->cdev, "usb_ep_queue error on ep0\n");
 		}
 	}
-	
+
 	return 0;
+
+start_fail:
+	/*
+	 * Setup failed - USB is not actually running.  Make sure
+	 * in_ep_enabled stays false and restart the silence drain so the
+	 * ALSA ring buffer keeps moving and bluealsa-aplay doesn't block.
+	 * Reset the time baseline so the time-based drain calculation
+	 * doesn't overshoot due to a stale start time.
+	 */
+	audio->in_ep_enabled = false;
+	if (audio->ss && audio->period_us) {
+		audio->silence_start_ktime = ktime_get();
+		audio->silence_start_hw_ptr = audio->hw_ptr;
+		mod_delayed_work(system_wq, &audio->silence_work,
+				 usecs_to_jiffies(audio->period_us));
+	}
+	return ret;
 }
 
 static int ipod_audio_stop(struct ipod_audio* audio) {
@@ -394,9 +535,19 @@ static int ipod_audio_stop(struct ipod_audio* audio) {
 			audio->in_req[i] = NULL;
 		}
 	}
-				
 	usb_ep_disable(audio->in_ep);
 
+	/*
+	 * If the PCM stream is still running, start draining the ALSA ring
+	 * buffer at the correct rate so bluealsa-aplay never sees avail==0.
+	 * Record the start point for the time-based hw_ptr calculation.
+	 */
+	if (audio->ss && audio->period_us) {
+		audio->silence_start_ktime = ktime_get();
+		audio->silence_start_hw_ptr = audio->hw_ptr;
+		schedule_delayed_work(&audio->silence_work,
+				 usecs_to_jiffies(audio->period_us));
+	}
 	return 0;
 }
 
@@ -512,6 +663,7 @@ static int ipod_audio_bind(struct usb_configuration *conf, struct usb_function *
 	{
 		audio->in_req[i] = NULL;
 	}
+	INIT_DELAYED_WORK(&audio->silence_work, ipod_audio_silence_work_fn);
 
 	//AUDIO CARD
 	audio->pdev = platform_device_alloc("snd_usb_ipod", -1);
@@ -575,6 +727,8 @@ static void ipod_audio_unbind(struct usb_configuration *conf, struct usb_functio
 	int i;
 	struct ipod_audio *audio = func_to_ipod_audio(func);
 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+
+	cancel_delayed_work_sync(&audio->silence_work);
 
 	if (audio->card != NULL)
 	{
