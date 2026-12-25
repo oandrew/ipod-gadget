@@ -27,6 +27,13 @@ static ushort product_id = 0;
 module_param(product_id, ushort, 0);
 MODULE_PARM_DESC(product_id, "Override USB Product ID");
 
+static bool high_speed = true;
+module_param(high_speed, bool, 0444);
+MODULE_PARM_DESC(high_speed,
+	"Advertise USB_SPEED_HIGH (default) instead of USB_SPEED_FULL; "
+	"needed on high-speed-only UDCs, set to 0 for the upstream "
+	"full-speed-only behaviour");
+
 static struct usb_function_instance *fi_ms;
 static struct usb_function *f_ms;
 
@@ -185,7 +192,8 @@ static struct usb_composite_driver ipod_driver = {
 	.name = "g_ipod",
 	.dev = &device_desc,
 	.strings = ipod_strings,
-	.max_speed = USB_SPEED_FULL,
+	/* Set from the high_speed module parameter in ipod_init(). */
+	.max_speed = USB_SPEED_HIGH,
 
 	.bind = ipod_bind,
 	.unbind = ipod_unbind,
@@ -212,6 +220,11 @@ static int __init ipod_init(void)
 		device_desc.idProduct = cpu_to_le16(product_id);
 		pr_info("override usb idProduct: %04x\n", product_id);
 	}
+
+	if(!high_speed) {
+		ipod_driver.max_speed = USB_SPEED_FULL;
+	}
+	pr_info("max_speed: %s\n", high_speed ? "high-speed" : "full-speed");
 
 	return usb_composite_probe(&ipod_driver);
 	
